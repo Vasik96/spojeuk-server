@@ -1,6 +1,6 @@
 # spojeuk-server (`spoje-feed`)
 
-Server pro [Spoje UK](https://github.com/Vasik96/spojeuk) (Android appka) a [web](https://github.com/Vasik96/spojeuk_web): průběžně stahuje polohy vozidel z více zdrojů, slučuje je do jednoho seznamu a drží poslední známé polohy, když zdroj na chvíli vozidlo vynechá.
+Server pro [Spoje UK](https://github.com/Vasik96/spojeuk) (Android appka) a [web](https://github.com/Vasik96/spojeuk-web): průběžně stahuje polohy vozidel z více zdrojů, slučuje je do jednoho seznamu a drží poslední známé polohy, když zdroj na chvíli vozidlo vynechá.
 
 Zdroje poloh občas na desítky sekund až minuty vynechají vozidla, hlavně MHD. Appka neběží celý den, takže si výpadek nemá jak pamatovat. Server ano: vozidlo, které ze zdroje zmizelo, vrací dál s poslední polohou (MHD až 5 min, ostatní 3 min) a u každého posílá stáří polohy.
 

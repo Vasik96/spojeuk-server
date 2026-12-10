@@ -1011,10 +1011,66 @@ struct PmdpApi {
     token_at: f64,
     /// ConnectionId → (kdy, odpověď {"trip": …})
     trips: HashMap<String, (f64, Arc<[u8]>)>,
+    /// ConnectionId → (kdy, stav, chyba): neúspěšné dotazy, aby se opakovaný dotaz na neexistující spoj
+    /// nepouštěl pořád znovu na PMDP
+    fails: HashMap<String, (f64, u16, String)>,
+    /// kdy naposledy selhalo založení relace (PMDP nedostupné / blokuje): chvíli se to nezkouší znovu
+    session_fail_at: f64,
 }
 
 const PMDP_TRIP_TTL_S: f64 = 600.0;
 const PMDP_TOKEN_TTL_S: f64 = 1800.0;
+/// jak dlouho si pamatovat neúspěšný dotaz na trasu (s)
+const PMDP_FAIL_TTL_S: f64 = 60.0;
+/// po selhání relace se PMDP nejméně tolik sekund neoslovuje
+const PMDP_SESSION_BACKOFF_S: f64 = 15.0;
+/// Nejvýš tolik dotazů na trasu PMDP najednou. Běží ve vlastních vláknech, takže pomalé PMDP nikdy nezablokuje
+/// HTTP vlákna (a tím /api/vehicles); nad limit se hned vrátí 503.
+const PMDP_TRIP_MAX_INFLIGHT: usize = 4;
+static PMDP_TRIP_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Uvolní místo v PMDP_TRIP_INFLIGHT i při panice vlákna.
+struct InflightGuard;
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        PMDP_TRIP_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+fn pmdp_trip_slot() -> Option<InflightGuard> {
+    use std::sync::atomic::Ordering;
+    // přičíst a případně hned vrátit (guard odečte); funguje i se starším Rustem bez fetch_update/try_update
+    let guard = InflightGuard;
+    (PMDP_TRIP_INFLIGHT.fetch_add(1, Ordering::AcqRel) < PMDP_TRIP_MAX_INFLIGHT).then_some(guard)
+}
+
+/// Platné ConnectionId: nepovinné "-" a 1–13 číslic.
+fn pmdp_conn_ok(conn: &str) -> bool {
+    let d = conn.strip_prefix('-').unwrap_or(conn);
+    !d.is_empty() && d.len() <= 13 && d.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Odpověď bez sítě: neplatný dotaz, vypnuté PMDP, nebo výsledek z cache (i neúspěch). None = je potřeba se zeptat PMDP.
+fn pmdp_trip_cached(sh: &Shared, conn: &str) -> Option<Result<Arc<[u8]>, (u16, String)>> {
+    if !sh.cfg.pmdp_enabled {
+        return Some(Err((404, "PMDP vypnuto".into())));
+    }
+    if !pmdp_conn_ok(conn) {
+        return Some(Err((400, "conn musí být číslo spoje (ConnectionId)".into())));
+    }
+    let t = now();
+    let g = lock(&sh.pmdp_api);
+    if let Some((at, b)) = g.trips.get(conn) {
+        if t - at < PMDP_TRIP_TTL_S {
+            return Some(Ok(b.clone()));
+        }
+    }
+    if let Some((at, st, e)) = g.fails.get(conn) {
+        if t - at < PMDP_FAIL_TTL_S {
+            return Some(Err((*st, e.clone())));
+        }
+    }
+    None
+}
 
 fn pmdp_agent() -> &'static ureq::Agent {
     static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
@@ -1038,7 +1094,10 @@ fn pmdp_new_session(base: &str) -> Result<(String, String), String> {
     Ok((html[i..j].to_string(), cookie))
 }
 
-fn pmdp_fetch_trip(sh: &Shared, conn: &str, token: &str, cookie: &str) -> Result<serde_json::Value, String> {
+/// Chyba dotazu na trasu: (true = PMDP odpovědělo, jen bez použitelného spoje; false = síť / chyba serveru PMDP).
+type TripErr = (bool, String);
+
+fn pmdp_fetch_trip(sh: &Shared, conn: &str, token: &str, cookie: &str) -> Result<serde_json::Value, TripErr> {
     let base = &sh.cfg.pmdp_base;
     let body = format!(r#"{{"SegmentId":{{"ConnectionId":{conn}}},"IncludeDetailedPath":true}}"#);
     let resp = pmdp_agent()
@@ -1050,36 +1109,38 @@ fn pmdp_fetch_trip(sh: &Shared, conn: &str, token: &str, cookie: &str) -> Result
         .set("X-API-Request-Verification-Token", token)
         .set("Cookie", cookie)
         .send_string(&body)
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_slice(&read_body(resp)?).map_err(|e| format!("JSON: {e}"))?;
-    pmdp::parse_path(&v)
+        .map_err(|e| match e {
+            // 4xx = PMDP dotaz odmítlo (neznámý spoj, špatný token); 5xx a síť = dočasná chyba
+            ureq::Error::Status(c, _) => (c < 500, format!("HTTP {c}")),
+            e => (false, e.to_string()),
+        })?;
+    let raw = read_body(resp).map_err(|e| (false, e))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| (true, format!("JSON: {e}")))?;
+    pmdp::parse_path(&v).map_err(|e| (true, e))
 }
 
 /// /api/trip/pmdp?conn=<ConnectionId>: zastávky a tvar trasy spoje PMDP ve tvaru /api/vehicle-trip webu.
 fn pmdp_trip(sh: &Shared, conn: &str) -> Result<Arc<[u8]>, (u16, String)> {
-    if !sh.cfg.pmdp_enabled {
-        return Err((404, "PMDP vypnuto".into()));
-    }
-    let ok_id = !conn.is_empty() && conn.len() <= 14 && conn.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit());
-    if !ok_id || conn.trim_start_matches('-').is_empty() {
-        return Err((400, "conn musí být číslo spoje (ConnectionId)".into()));
+    if let Some(r) = pmdp_trip_cached(sh, conn) {
+        return r;
     }
     let t = now();
     let (mut token, mut cookie) = {
         let g = lock(&sh.pmdp_api);
-        if let Some((at, b)) = g.trips.get(conn) {
-            if t - at < PMDP_TRIP_TTL_S {
-                return Ok(b.clone());
-            }
-        }
         let fresh = !g.token.is_empty() && t - g.token_at < PMDP_TOKEN_TTL_S;
         if fresh { (g.token.clone(), g.cookie.clone()) } else { (String::new(), String::new()) }
     };
-    let mut result = Err(String::new());
+    let mut result: Result<Value, TripErr> = Err((false, String::new()));
     // nejvýš dva pokusy: s uloženou relací a s novou (vypršelý token / cookie)
     for attempt in 0..2 {
         if token.is_empty() || attempt == 1 {
-            let (tk, ck) = pmdp_new_session(&sh.cfg.pmdp_base).map_err(|e| (502, format!("relace PMDP: {e}")))?;
+            if now() - lock(&sh.pmdp_api).session_fail_at < PMDP_SESSION_BACKOFF_S {
+                return Err((502, "relace PMDP: dočasně nedostupné".into()));
+            }
+            let (tk, ck) = pmdp_new_session(&sh.cfg.pmdp_base).map_err(|e| {
+                lock(&sh.pmdp_api).session_fail_at = now();
+                (502, format!("relace PMDP: {e}"))
+            })?;
             let mut g = lock(&sh.pmdp_api);
             g.token = tk.clone();
             g.cookie = ck.clone();
@@ -1092,9 +1153,28 @@ fn pmdp_trip(sh: &Shared, conn: &str) -> Result<Arc<[u8]>, (u16, String)> {
             break;
         }
     }
-    let trip = result.map_err(|e| (502, format!("trasa PMDP: {e}")))?;
-    let body: Arc<[u8]> = Arc::from(serde_json::to_vec(&json!({ "trip": trip })).unwrap_or_default());
     let mut g = lock(&sh.pmdp_api);
+    let trip = match result {
+        Ok(trip) => trip,
+        Err((answered, e)) => {
+            let err = (502, format!("trasa PMDP: {e}"));
+            // výpadek sítě / chyba PMDP se nepamatuje (běžný uživatel to hned zkusí znovu); jen když PMDP
+            // odpovědělo i s novou relací, ale spoj nevrátilo, ať se dotaz na neexistující spoj hned neopakuje
+            if !answered {
+                return Err(err);
+            }
+            if g.fails.len() > 2000 {
+                g.fails.retain(|_, (at, _, _)| t - *at < PMDP_FAIL_TTL_S);
+                if g.fails.len() > 2000 {
+                    g.fails.clear();
+                }
+            }
+            g.fails.insert(conn.to_string(), (t, err.0, err.1.clone()));
+            return Err(err);
+        }
+    };
+    let body: Arc<[u8]> = Arc::from(serde_json::to_vec(&json!({ "trip": trip })).unwrap_or_default());
+    g.fails.remove(conn);
     if g.trips.len() > 500 {
         g.trips.retain(|_, (at, _)| t - *at < PMDP_TRIP_TTL_S);
         if g.trips.len() > 500 {
@@ -1626,7 +1706,47 @@ fn rate_limited(rq: &tiny_http::Request, sh: &Shared) -> Option<u64> {
     }
 }
 
-fn handle(rq: tiny_http::Request, sh: &Shared) {
+/// `log`: zapsat chybu 5xx do logu (u odpovědi z cache ne, jinak by opakovaný dotaz zaplavil log).
+fn respond_trip(rq: tiny_http::Request, r: Result<Arc<[u8]>, (u16, String)>, log: bool) {
+    let (status, b, cache) = match r {
+        Ok(b) => (200, b, "public, max-age=300"),
+        Err((st, e)) => {
+            if log && st >= 500 {
+                warn!("{}", e);
+            }
+            (st, Arc::from(json!({ "error": e }).to_string().into_bytes()), "no-store")
+        }
+    };
+    let len = b.len();
+    let resp = Response::new(
+        StatusCode(status),
+        vec![hdr("Content-Type", "application/json; charset=utf-8"), hdr("Cache-Control", cache)],
+        Cursor::new(b),
+        Some(len),
+        None,
+    );
+    let _ = rq.respond(resp);
+}
+
+/// Moc souběžných dotazů na trasy PMDP: hned 503, ať klient chvíli počká.
+fn respond_busy(rq: tiny_http::Request) {
+    let body = br#"{"error":"busy"}"#.to_vec();
+    let len = body.len();
+    let resp = Response::new(
+        StatusCode(503),
+        vec![
+            hdr("Content-Type", "application/json; charset=utf-8"),
+            hdr("Retry-After", "2"),
+            hdr("Cache-Control", "no-store"),
+        ],
+        Cursor::new(body),
+        Some(len),
+        None,
+    );
+    let _ = rq.respond(resp);
+}
+
+fn handle(rq: tiny_http::Request, sh: &Arc<Shared>) {
     if *rq.method() != Method::Get {
         let _ = rq.respond(Response::empty(501));
         return;
@@ -1717,24 +1837,24 @@ fn handle(rq: tiny_http::Request, sh: &Shared) {
                 .find_map(|kv| kv.strip_prefix("conn="))
                 .unwrap_or("")
                 .to_string();
-            let (status, b, cache) = match pmdp_trip(sh, &conn) {
-                Ok(b) => (200, b, "public, max-age=300"),
-                Err((st, e)) => {
-                    if st >= 500 {
-                        warn!("{}", e);
-                    }
-                    (st, Arc::from(json!({ "error": e }).to_string().into_bytes()), "no-store")
-                }
+            // z cache (nebo neplatný dotaz) hned; jinak dotaz na PMDP ve vlastním vlákně, aby pomalé PMDP
+            // nezablokovalo HTTP vlákna, a nejvýš PMDP_TRIP_MAX_INFLIGHT najednou
+            if let Some(r) = pmdp_trip_cached(sh, &conn) {
+                return respond_trip(rq, r, false);
+            }
+            let Some(slot) = pmdp_trip_slot() else {
+                return respond_busy(rq);
             };
-            let len = b.len();
-            let resp = Response::new(
-                StatusCode(status),
-                vec![hdr("Content-Type", "application/json; charset=utf-8"), hdr("Cache-Control", cache)],
-                Cursor::new(b),
-                Some(len),
-                None,
-            );
-            let _ = rq.respond(resp);
+            let s = sh.clone();
+            let spawned = thread::Builder::new().name("pmdp-trip".into()).stack_size(512 * 1024).spawn(move || {
+                let _slot = slot;
+                let r = pmdp_trip(&s, &conn);
+                respond_trip(rq, r, true);
+            });
+            if let Err(e) = spawned {
+                // vlákno nevzniklo: rq i slot se zahodily v closure, klient dostane uzavřené spojení
+                warn!("vlákno pro trasu PMDP nevzniklo: {}", e);
+            }
             return;
         }
         "/api/raw/pmdp" => {
@@ -1857,7 +1977,14 @@ fn main() {
             vehicles: 0,
             last_fetch_ms: 0,
         }),
-        pmdp_api: Mutex::new(PmdpApi { token: String::new(), cookie: String::new(), token_at: 0.0, trips: HashMap::new() }),
+        pmdp_api: Mutex::new(PmdpApi {
+            token: String::new(),
+            cookie: String::new(),
+            token_at: 0.0,
+            trips: HashMap::new(),
+            fails: HashMap::new(),
+            session_fail_at: 0.0,
+        }),
         pid: Mutex::new(Pid {
             list: Vec::new(),
             list_ts: 0.0,
@@ -1948,7 +2075,25 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_vehicle_ids;
+    use super::{parse_vehicle_ids, pmdp_conn_ok, pmdp_trip_slot, PMDP_TRIP_MAX_INFLIGHT};
+
+    #[test]
+    fn pmdp_conn_validation() {
+        assert!(pmdp_conn_ok("-685625"));
+        assert!(pmdp_conn_ok("123"));
+        assert!(pmdp_conn_ok("1234567890123"));
+        for bad in ["", "-", "--5", "abc", "1a", "12345678901234", "1 2", "1;2"] {
+            assert!(!pmdp_conn_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pmdp_trip_slots_are_capped_and_released() {
+        let held: Vec<_> = (0..PMDP_TRIP_MAX_INFLIGHT).map(|_| pmdp_trip_slot().expect("volné místo")).collect();
+        assert!(pmdp_trip_slot().is_none());
+        drop(held);
+        assert!(pmdp_trip_slot().is_some());
+    }
 
     #[test]
     fn parses_christmas_vehicle_ids() {
